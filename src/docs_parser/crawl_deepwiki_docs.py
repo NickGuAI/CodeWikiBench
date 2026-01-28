@@ -160,6 +160,7 @@ class MCPClient(BaseModel):
         finally:
             await self.close_session()
 
+    @_retry_on_transient
     async def execute_call_tool(self, tool_name: str, args: Dict) -> CallToolResult:
         async with sse_client(**self.server_params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -341,7 +342,8 @@ async def crawl_deepwiki_docs(url: str, output_dir: str):
     repo_name = GitHubRepoProcessor.get_repo_info(url)['full_name']
 
     read_wiki_structure_result = await client.call_tool("read_wiki_structure", {"repoName": repo_name})
-    
+    validate_tool_result(read_wiki_structure_result, "read_wiki_structure")
+
     headers = read_wiki_structure_result.content[0].text.strip().split("\n")[2:]
     for i in range(len(headers)):
         header = headers[i].split("- ")[-1]
@@ -349,7 +351,8 @@ async def crawl_deepwiki_docs(url: str, output_dir: str):
         headers[i] = header
 
     read_wiki_contents_result = await client.call_tool("read_wiki_contents", {"repoName": repo_name})
-    # print(f"read_wiki_contents_result: {read_wiki_contents_result}")
+    validate_tool_result(read_wiki_contents_result, "read_wiki_contents")
+
     # save the result to a md file
     for i, content in enumerate(read_wiki_contents_result.content):
         with open(os.path.join(output_dir, f"content_{i}.md"), "w") as f:
