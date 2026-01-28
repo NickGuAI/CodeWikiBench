@@ -1,13 +1,56 @@
 import asyncio
 import json
+import logging
 import os
 import argparse
 from pydantic import BaseModel, Field
 from typing import Dict, List, Optional, Any
 
+import httpx
 from mcp import ClientSession
 from mcp.client.sse import sse_client
 from mcp.types import CallToolResult, Tool as MCPTool
+from tenacity import (
+    retry,
+    stop_after_attempt,
+    wait_exponential,
+    retry_if_exception_type,
+    before_sleep_log,
+)
+
+logger = logging.getLogger(__name__)
+
+# Retry configuration for transient HTTP errors
+_retry_on_transient = retry(
+    stop=stop_after_attempt(5),
+    wait=wait_exponential(multiplier=1, min=1, max=30),
+    retry=retry_if_exception_type((
+        httpx.HTTPStatusError,
+        httpx.ConnectError,
+        httpx.TimeoutException,
+        TimeoutError,
+        ConnectionError,
+    )),
+    before_sleep=before_sleep_log(logger, logging.WARNING),
+    reraise=True,
+)
+
+
+def validate_tool_result(result: CallToolResult, tool_name: str) -> None:
+    """Validate a CallToolResult and raise RuntimeError if invalid.
+
+    Args:
+        result: The CallToolResult to validate
+        tool_name: Name of the tool for error messages
+
+    Raises:
+        RuntimeError: If the result indicates an error or has no content
+    """
+    if result.isError:
+        error_msg = result.content[0].text if result.content else "Unknown error"
+        raise RuntimeError(f"Tool '{tool_name}' returned error: {error_msg}")
+    if not result.content:
+        raise RuntimeError(f"Tool '{tool_name}' returned empty content")
 
 
 class MCPClient(BaseModel):
@@ -50,12 +93,13 @@ class MCPClient(BaseModel):
         )
             
 
+    @_retry_on_transient
     async def connect_sse(self) -> None:
 
         if self.session:
             await self.close_session()
 
-        print('Connecting to MCP server')
+        logger.info('Connecting to MCP server at %s', self.server_url)
 
         try:
             async with sse_client(**self.server_params) as (read, write):
@@ -63,7 +107,7 @@ class MCPClient(BaseModel):
                     self.session = session
                     await self._initialize_and_list_tools()
         except Exception as e:
-            print(f'Error connecting to {self.server_url}: {str(e)}')
+            logger.error('Error connecting to %s: %s', self.server_url, str(e))
             raise
 
     async def _initialize_and_list_tools(self) -> None:
@@ -77,10 +121,7 @@ class MCPClient(BaseModel):
         # resgist mcp tools
         self.regist_mcp_tools(response.tools)
 
-        # print(
-        #     f'Connected to server with tools: {response.tools}'
-        # )
-        print("Connected to server with tools")
+        logger.info("Connected to server with tools")
 
     async def call_tool(self, tool_name: str, args: Dict) -> CallToolResult:
         """Call a tool on the MCP server with automatic reconnection on failure.
@@ -119,6 +160,7 @@ class MCPClient(BaseModel):
         finally:
             await self.close_session()
 
+    @_retry_on_transient
     async def execute_call_tool(self, tool_name: str, args: Dict) -> CallToolResult:
         async with sse_client(**self.server_params) as (read, write):
             async with ClientSession(read, write) as session:
@@ -300,7 +342,8 @@ async def crawl_deepwiki_docs(url: str, output_dir: str):
     repo_name = GitHubRepoProcessor.get_repo_info(url)['full_name']
 
     read_wiki_structure_result = await client.call_tool("read_wiki_structure", {"repoName": repo_name})
-    
+    validate_tool_result(read_wiki_structure_result, "read_wiki_structure")
+
     headers = read_wiki_structure_result.content[0].text.strip().split("\n")[2:]
     for i in range(len(headers)):
         header = headers[i].split("- ")[-1]
@@ -308,7 +351,8 @@ async def crawl_deepwiki_docs(url: str, output_dir: str):
         headers[i] = header
 
     read_wiki_contents_result = await client.call_tool("read_wiki_contents", {"repoName": repo_name})
-    # print(f"read_wiki_contents_result: {read_wiki_contents_result}")
+    validate_tool_result(read_wiki_contents_result, "read_wiki_contents")
+
     # save the result to a md file
     for i, content in enumerate(read_wiki_contents_result.content):
         with open(os.path.join(output_dir, f"content_{i}.md"), "w") as f:
